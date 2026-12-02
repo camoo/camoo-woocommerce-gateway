@@ -1,5 +1,15 @@
 *** WooCommerce CamooPay Changelog ***
 
+2026-11-11 - version 1.1.0
+* Fixed - Accept the Camoo Payment API HTTP 201 cash-out response.
+* Added - Support for WooCommerce Blocks checkout phone number submission.
+* Fixed - Register plugin hooks before WooCommerce and WordPress lifecycle actions run.
+* Fixed - Authenticate notification webhook endpoint with HMAC-SHA256 signature verification.
+* Fixed - Reconcile payment verification in webhook confirmation and admin check using provider transaction ID.
+* Fixed - Ensure payment is verified before order is marked completed and stock reduced.
+* Fixed - Enforce strict webhook status transitions to prevent alterations of completed/processing orders.
+* Fixed - Prevent storing raw phone numbers in order metadata during Blocks checkout.
+
 2025-02-21 - version 1.0.6
 * Fixed - General update to the plugin
 * Fixed - Ensure metadata is saved correctly
