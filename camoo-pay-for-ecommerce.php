@@ -7,7 +7,7 @@ declare(strict_types=1);
  * Requires Plugins: woocommerce
  * Plugin URI: https://github.com/camoo/camoo-woocommerce-gateway
  * Description: Receive Mobile Money payments on your store using CamooPay for WooCommerce.
- * Version: 1.0.9
+ * Version: 1.1.0
  * Tested up to: 6.9
  * Author: Camoo Sarl
  * Author URI: https://profiles.wordpress.org/camoo/
@@ -37,10 +37,7 @@ if (version_compare(PHP_VERSION, '8.1', '<')) {
 
 require_once __DIR__ . '/includes/Plugin.php';
 require_once __DIR__ . '/includes/admin/PluginAdmin.php';
-/**
- * Delay plugin boot until plugins_loaded
- */
-add_action('plugins_loaded', static function () {
+add_action('plugins_loaded', static function (): void {
     if (!class_exists('\WooCommerce')) {
         add_action('admin_notices', static function(): void {
             echo '<div class="notice notice-error"><p>'
@@ -51,17 +48,14 @@ add_action('plugins_loaded', static function () {
         return;
     }
 
-    // Defer real plugin startup
-    add_action('init', static function(): void {
-        $plugin = new Plugin(
-            __FILE__,
-            'WC_CamooPay_Gateway',
-            'Gateway',
-            'CamooPay for e-commerce payment gateway',
-            '1.0.9'
-        );
+    $plugin = new Plugin(
+        __FILE__,
+        'WC_CamooPay_Gateway',
+        'Gateway',
+        'CamooPay for e-commerce payment gateway',
+        '1.1.0'
+    );
 
-        $plugin->register();
-        $plugin->onInit();
-    });
+    $plugin->register();
+    $plugin->onInit();
 }, 0);

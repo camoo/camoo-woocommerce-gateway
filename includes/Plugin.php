@@ -21,13 +21,14 @@ use WC_Geolocation;
 use WC_Order;
 use WC_Order_Query;
 use WC_Order_Refund;
+use WP_Error;
 use WP_REST_Request;
 
 defined('ABSPATH') || exit;
 if (!class_exists(Plugin::class)) {
     class Plugin
     {
-        public const WC_CAMOO_PAY_DB_VERSION = '1.0.9';
+        public const WC_CAMOO_PAY_DB_VERSION = '1.1.0';
 
         public const DEFAULT_TITLE = 'CamooPay';
 
@@ -124,19 +125,46 @@ if (!class_exists(Plugin::class)) {
             }
         }
 
+        /** @var array<int, string> */
+        private static array $blocksCheckoutPhones = [];
+
+        public static function setBlocksCheckoutPhone(int $orderId, string $phone): void
+        {
+            if ($orderId > 0) {
+                self::$blocksCheckoutPhones[$orderId] = $phone;
+            }
+        }
+
+        public static function getBlocksCheckoutPhone(int $orderId): ?string
+        {
+            return self::$blocksCheckoutPhones[$orderId] ?? null;
+        }
+
+        public static function clearBlocksCheckoutPhone(int $orderId): void
+        {
+            unset(self::$blocksCheckoutPhones[$orderId]);
+        }
+
         public function manage_api_order_from_request(WC_Order $order, WP_REST_Request $request): void
         {
-            $payment_data = $request->get_param('payment_data') ?? [];
+            $payment_data = $request->get_param('payment_data');
+            if (!is_array($payment_data)) {
+                return;
+            }
 
             foreach ($payment_data as $item) {
                 if (
+                    is_array($item) &&
                     isset($item['key'], $item['value']) &&
                     $item['key'] === 'camoo_pay_phone_number'
                 ) {
-                    $order->update_meta_data(
-                        MetaKeysEnum::BUYER_MOBILE_MONEY_NUMBER->value,
-                        sanitize_text_field($item['value'])
-                    );
+                    $phone = self::cleanUpPhone((string)$item['value']);
+                    if (!preg_match('/^\d{9}$/', $phone)) {
+                        return;
+                    }
+
+                    self::setBlocksCheckoutPhone($order->get_id(), $phone);
+                    break;
                 }
             }
         }
@@ -194,7 +222,8 @@ if (!class_exists(Plugin::class)) {
             if (
                 !function_exists('is_checkout') ||
                 !is_checkout() ||
-                !function_exists('WC')
+                !function_exists('WC') ||
+                !isset(WC()->payment_gateways()->get_available_payment_gateways()[self::WC_CAMOO_PAY_GATEWAY_ID])
             ) {
                 return;
             }
@@ -205,6 +234,15 @@ if (!class_exists(Plugin::class)) {
                 ['wc-blocks-registry', 'wp-element', 'wp-i18n'],
                 self::WC_CAMOO_PAY_DB_VERSION,
                 true
+            );
+
+            wp_localize_script(
+                'camoo-pay-blocks',
+                'camooPaySettings',
+                [
+                    'iconUrl' => plugins_url('/assets/images/camoo-pay.png', __FILE__),
+                    'momoIconUrl' => plugins_url('/assets/images/online_momo.png', __FILE__),
+                ]
             );
 
             wp_enqueue_script('camoo-pay-blocks');
@@ -238,7 +276,7 @@ if (!class_exists(Plugin::class)) {
              * Example usage:
              *
              *     // The action callback function.
-             *     Function example_on_change_status_callback( $order, $status) {
+             *     function example_on_change_status_callback( $order, $status) {
              *         // (maybe) do something for the $order and $status info depending on your logic.
              *     }
              *
@@ -271,12 +309,12 @@ if (!class_exists(Plugin::class)) {
                 [
                     'methods' => 'GET',
                     'callback' => [new WC_CamooPay_Gateway(), 'onNotification'],
-                    'permission_callback' => '__return_true',
+                    'permission_callback' => [$this, 'validateNotificationPermission'],
                     'args' => [
                         'status' => [
                             'required' => true,
-                            'validate_callback' => function ($param) {
-                                return in_array($param, array_map(fn ($status) => strtolower($status->value), Status::cases()));
+                            'validate_callback' => static function ($value): bool {
+                                return is_string($value) && Status::tryFrom(strtoupper($value)) !== null;
                             },
                         ],
                         'trx' => [
@@ -295,11 +333,95 @@ if (!class_exists(Plugin::class)) {
                                 return is_string($value);
                             },
                         ],
+                        'sig' => [
+                            'required' => false,
+                            'validate_callback' => static function ($value): bool {
+                                return is_string($value);
+                            },
+                        ],
                     ],
                 ],
             );
+        }
 
-            flush_rewrite_rules();
+        public static function getCredentials(): array
+        {
+            if (function_exists('WC')) {
+                WC()->payment_gateways();
+            }
+            $settings = get_option('woocommerce_' . self::WC_CAMOO_PAY_GATEWAY_ID . '_settings', []);
+
+            return [
+                'key' => sanitize_text_field($settings['camoo_pay_key'] ?? ''),
+                'secret' => sanitize_text_field($settings['camoo_pay_secret'] ?? ''),
+            ];
+        }
+
+        public static function getPaymentApi(): ?PaymentApi
+        {
+            $credentials = self::getCredentials();
+            if (empty($credentials['key']) || empty($credentials['secret'])) {
+                return null;
+            }
+
+            $client = Client::create($credentials['key'], $credentials['secret']);
+
+            return new PaymentApi($client);
+        }
+
+        public static function computeNotificationSignature(WP_REST_Request $request, string $secret): string
+        {
+            $parts = [];
+            foreach (['payment_id', 'status', 'status_time', 'trx'] as $param) {
+                $val = $request->get_param($param);
+                if ($val !== null && $val !== '') {
+                    $parts[] = rawurlencode($param) . '=' . rawurlencode((string)$val);
+                }
+            }
+            $baseString = implode('&', $parts);
+
+            return hash_hmac('sha256', $baseString, $secret);
+        }
+
+        public function validateNotificationPermission(WP_REST_Request $request): bool|WP_Error
+        {
+            $credentials = self::getCredentials();
+            $apiSecret = $credentials['secret'];
+
+            if (empty($apiSecret)) {
+                self::$logger?->error(__FILE__, __LINE__, 'CamooPay API secret is not configured');
+
+                return new WP_Error(
+                    'camoo_pay_missing_credentials',
+                    __('CamooPay credentials are not configured.', 'camoo-pay-for-ecommerce'),
+                    ['status' => 500]
+                );
+            }
+
+            $sig = $request->get_param('sig') ?: $request->get_header('x-camoo-signature');
+            if (empty($sig) || !is_string($sig)) {
+                self::$logger?->error(__FILE__, __LINE__, 'Missing signature in notification request');
+
+                return new WP_Error(
+                    'camoo_pay_unauthenticated',
+                    __('Missing webhook signature.', 'camoo-pay-for-ecommerce'),
+                    ['status' => 401]
+                );
+            }
+
+            $expectedSig = self::computeNotificationSignature($request, $apiSecret);
+
+            if (!hash_equals($expectedSig, (string)$sig)) {
+                self::$logger?->error(__FILE__, __LINE__, 'Invalid signature in notification request');
+
+                return new WP_Error(
+                    'camoo_pay_forbidden',
+                    __('Invalid webhook signature.', 'camoo-pay-for-ecommerce'),
+                    ['status' => 403]
+                );
+            }
+
+            return true;
         }
 
         public function onPluginActionLinks($links)
@@ -406,10 +528,27 @@ if (!class_exists(Plugin::class)) {
             string $merchantReferenceId,
             ?Payment $payment = null
         ): void {
+            if (empty($order) || !($order instanceof WC_Order)) {
+                return;
+            }
 
-            $current = $order->get_meta(MetaKeysEnum::PAYMENT_ORDER_STATUS->value);
+            $currentMetaStatus = (string)$order->get_meta(MetaKeysEnum::PAYMENT_ORDER_STATUS->value);
+            $normalizedStatus = sanitize_title($status);
 
-            if ($current === sanitize_title($status)) {
+            if ($currentMetaStatus === $normalizedStatus) {
+                return;
+            }
+
+            $currentWcStatus = $order->get_status();
+            if (
+                in_array($currentWcStatus, ['completed', 'processing'], true) &&
+                !in_array(strtoupper($status), ['CONFIRMED', 'SUCCESS'], true)
+            ) {
+                self::$logger?->warning(
+                    __FILE__,
+                    __LINE__,
+                    sprintf('Ignored status %s for already %s order %d', $status, $currentWcStatus, $order->get_id())
+                );
                 return;
             }
 
@@ -466,9 +605,27 @@ if (!class_exists(Plugin::class)) {
             WC_Order $order,
             Status $status,
             ?string $merchantReferenceId = null,
-            ?Payment $payment = null,
+            ?Payment $payment = null
         ): void {
             if ($order->get_payment_method() !== self::WC_CAMOO_PAY_GATEWAY_ID) {
+                return;
+            }
+
+            $currentStatus = $order->get_status();
+            if (
+                in_array($currentStatus, ['completed', 'processing'], true) &&
+                !in_array($status, [Status::CONFIRMED, Status::SUCCESS], true)
+            ) {
+                self::$logger?->warning(
+                    __FILE__,
+                    __LINE__,
+                    sprintf(
+                        'Ignored status transition to %s for already %s order %d',
+                        $status->value,
+                        $currentStatus,
+                        $order->get_id()
+                    )
+                );
                 return;
             }
 
@@ -496,26 +653,70 @@ if (!class_exists(Plugin::class)) {
             string $merchantReferenceId,
             ?Payment $payment = null
         ): void {
+            if (empty($order) || !($order instanceof WC_Order)) {
+                return;
+            }
+
+            if ($order->get_status() === 'completed') {
+                return;
+            }
+
+            $verifyPayment = $payment;
+            if ($verifyPayment === null) {
+                $ptn = $order->get_meta(MetaKeysEnum::CAMOO_PAYMENT_TRANSACTION_ID->value);
+                if (empty($ptn)) {
+                    self::$logger?->error(
+                        __FILE__,
+                        __LINE__,
+                        sprintf('No provider transaction ID found for order %d', $order->get_id())
+                    );
+                    $order->add_order_note(
+                        __('CamooPay payment confirmation failed: missing provider transaction ID.', 'camoo-pay-for-ecommerce'),
+                        false
+                    );
+                    return;
+                }
+
+                $paymentApi = self::getPaymentApi();
+                if ($paymentApi === null) {
+                    self::$logger?->error(__FILE__, __LINE__, 'Missing CamooPay API credentials');
+                    $order->add_order_note(
+                        __('CamooPay payment confirmation failed: missing API credentials.', 'camoo-pay-for-ecommerce'),
+                        false
+                    );
+                    return;
+                }
+
+                try {
+                    $verifyPayment = $paymentApi->verify((string)$ptn);
+                } catch (Throwable $e) {
+                    self::$logger?->error(
+                        __FILE__,
+                        __LINE__,
+                        sprintf('Payment verification failed for order %d: %s', $order->get_id(), $e->getMessage())
+                    );
+                    $order->add_order_note(
+                        __('CamooPay payment cannot be confirmed: verification failed.', 'camoo-pay-for-ecommerce'),
+                        false
+                    );
+                    return;
+                }
+            }
+
+            $verifiedStatus = Status::tryFrom(strtoupper($verifyPayment->status));
+            if ($verifiedStatus !== Status::CONFIRMED && $verifiedStatus !== Status::SUCCESS) {
+                self::$logger?->warning(
+                    __FILE__,
+                    __LINE__,
+                    sprintf('Payment %s status is %s; cannot mark order %d as completed', $verifyPayment->id, $verifyPayment->status, $order->get_id())
+                );
+                return;
+            }
+
             $order->update_status('completed');
             wc_reduce_stock_levels($order->get_id());
 
-            $consumerKey = sanitize_text_field(get_option('camoo_pay_key') ?? '');
-            $consumerSecret = sanitize_text_field(get_option('camoo_pay_secret') ?? '');
-            $client = Client::create($consumerKey, $consumerSecret);
-            $paymentApi = new PaymentApi($client);
-
-            $ptn = $order->get_meta(MetaKeysEnum::PAYMENT_MERCHANT_TRANSACTION_ID->value);
-
-            try {
-                $verifyPayment = $payment ?? $paymentApi->verify($ptn);
-            } catch (Throwable) {
-                $order->add_order_note(
-                    __('CamooPay payment cannot be confirmed', 'camoo-pay-for-ecommerce'),
-                    true
-                );
-            }
-
-            $fees = $verifyPayment?->fees ?? null;
+            $fees = $verifyPayment->fees ?? null;
             $order->add_order_note(__('CamooPay payment completed', 'camoo-pay-for-ecommerce'), true);
             self::applyStatusChange(Status::CONFIRMED, $order, $merchantReferenceId, $fees);
         }
@@ -526,8 +727,12 @@ if (!class_exists(Plugin::class)) {
             string $merchantReferenceId,
             Status $realStatus
         ): void {
+            if (empty($order) || !($order instanceof WC_Order)) {
+                return;
+            }
+
             $currentStatus = $order->get_status();
-            if ($currentStatus === 'completed') {
+            if (in_array($currentStatus, ['completed', 'processing', 'cancelled', 'refunded'], true)) {
                 return;
             }
             $order->update_status('pending');
@@ -537,6 +742,20 @@ if (!class_exists(Plugin::class)) {
         /** @param bool|WC_Order|WC_Order_Refund $order */
         private static function processWebhookCanceled(mixed $order, string $merchantReferenceId): void
         {
+            if (empty($order) || !($order instanceof WC_Order)) {
+                return;
+            }
+
+            $currentStatus = $order->get_status();
+            if (in_array($currentStatus, ['completed', 'processing', 'refunded'], true)) {
+                self::$logger?->warning(
+                    __FILE__,
+                    __LINE__,
+                    sprintf('Cannot cancel order %d: order is already %s', $order->get_id(), $currentStatus)
+                );
+                return;
+            }
+
             $order->update_status('cancelled');
             $order->add_order_note(__('CamooPay payment cancelled', 'camoo-pay-for-ecommerce'), true);
             self::applyStatusChange(Status::CANCELED, $order, $merchantReferenceId);
@@ -545,6 +764,20 @@ if (!class_exists(Plugin::class)) {
         /** @param bool|WC_Order|WC_Order_Refund $order */
         private static function processWebhookFailed(mixed $order, string $merchantReferenceId): void
         {
+            if (empty($order) || !($order instanceof WC_Order)) {
+                return;
+            }
+
+            $currentStatus = $order->get_status();
+            if (in_array($currentStatus, ['completed', 'processing', 'refunded'], true)) {
+                self::$logger?->warning(
+                    __FILE__,
+                    __LINE__,
+                    sprintf('Cannot fail order %d: order is already %s', $order->get_id(), $currentStatus)
+                );
+                return;
+            }
+
             $order->update_status('failed');
             $order->add_order_note(__('CamooPay payment failed', 'camoo-pay-for-ecommerce'), true);
             self::applyStatusChange(Status::FAILED, $order, $merchantReferenceId);

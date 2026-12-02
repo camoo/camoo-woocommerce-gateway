@@ -3,7 +3,7 @@ Contributors: camoo
 Tags: Mobile Money, e-Commerce, Cameroon, MTN, Orange
 Requires Plugins: woocommerce
 Tested up to: 6.9
-Stable tag: 1.0.9
+Stable tag: 1.1.0
 License: GPLv2 or later
 License URI: http://www.gnu.org/licenses/gpl-2.0.html
 
@@ -87,6 +87,11 @@ More details can be found on the [documentation website](https://www.camoo.cm)
 N/A
 
 == Changelog ==
+= 1.1.0 =
+* Fixed - Accept the Camoo Payment API HTTP 201 cash-out response.
+* Fixed - Preserve guest billing details in WooCommerce Blocks checkout.
+* Added - Verify signed payment notifications before updating orders.
+
 = 1.0.9: Jan 03, 2026 =
 * Fixed - Fix rest API compatibility issue
 * Tweak - General code improvements

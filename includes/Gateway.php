@@ -18,6 +18,7 @@ use function wc_add_notice;
 use WC_Geolocation;
 use WC_Order;
 use WC_Payment_Gateway;
+use WP_REST_Request;
 use WP_REST_Response;
 
 defined('ABSPATH') || exit;
@@ -260,10 +261,10 @@ class WC_CamooPay_Gateway extends WC_Payment_Gateway
             if (!is_user_logged_in()) {
                 // For unlogged-in users, retrieve details from the payment form
                 $postData = $this->get_post_data();
-                $firstName = sanitize_text_field($postData['billing_first_name'] ?? '');
-                $lastName = sanitize_text_field($postData['billing_last_name'] ?? '');
-                $email = sanitize_email($postData['billing_email'] ?? '');
-                $phoneNumber = sanitize_text_field($postData['billing_phone'] ?? '');
+                $firstName = sanitize_text_field($postData['billing_first_name'] ?? $wcOrder->get_billing_first_name());
+                $lastName = sanitize_text_field($postData['billing_last_name'] ?? $wcOrder->get_billing_last_name());
+                $email = sanitize_email($postData['billing_email'] ?? $wcOrder->get_billing_email());
+                $phoneNumber = sanitize_text_field($postData['billing_phone'] ?? $wcOrder->get_billing_phone());
 
                 // Update the WooCommerce order with guest details
                 $wcOrder->set_billing_first_name($firstName);
@@ -280,7 +281,7 @@ class WC_CamooPay_Gateway extends WC_Payment_Gateway
 
             $this->handleOrderResponse($wcOrder, $payment);
 
-            $status = Status::tryFrom(strtoupper($payment->status));
+            $status = Status::tryFrom(strtoupper($payment?->status ?? ''));
             $fallbackStatus = $payment === null ? Status::FAILED : Status::IN_PROGRESS;
             $status = $status ?? $fallbackStatus;
 
@@ -328,16 +329,18 @@ class WC_CamooPay_Gateway extends WC_Payment_Gateway
             wc_add_notice(esc_html($exception->getMessage()), 'error');
 
             return [];
+        } finally {
+            Plugin::clearBlocksCheckoutPhone((int)$order_id);
         }
     }
 
-    public function onNotification(): WP_REST_Response
+    public function onNotification(?WP_REST_Request $request = null): WP_REST_Response
     {
-        $merchantReferenceId = sanitize_text_field(filter_input(INPUT_GET, 'trx'));
+        $merchantReferenceId = $request ? $request->get_param('trx') : filter_input(INPUT_GET, 'trx');
+        $merchantReferenceId = sanitize_text_field((string)$merchantReferenceId);
 
-        if (empty($merchantReferenceId) || !wp_is_uuid(sanitize_text_field($merchantReferenceId))) {
-            $this->logger->error(__FILE__, __LINE__, 'Invalid trx parameter: ' .
-                esc_html($merchantReferenceId));
+        if (empty($merchantReferenceId) || !wp_is_uuid($merchantReferenceId)) {
+            $this->logger->error(__FILE__, __LINE__, 'Invalid trx parameter: ' . esc_html($merchantReferenceId));
 
             return new WP_REST_Response([
                 'status' => 'KO',
@@ -348,7 +351,7 @@ class WC_CamooPay_Gateway extends WC_Payment_Gateway
         $order = Plugin::getPaymentHistoryByReferenceId($merchantReferenceId);
 
         $orderId = (int)($order?->get_id() ?? 0);
-        if (empty($orderId)) {
+        if (empty($orderId) || !($order instanceof WC_Order)) {
             $this->logger->error(__FILE__, __LINE__, 'onNotification:: Order Id not found');
 
             return new WP_REST_Response([
@@ -357,34 +360,90 @@ class WC_CamooPay_Gateway extends WC_Payment_Gateway
             ], 400);
         }
 
-        $status = filter_input(INPUT_GET, 'status');
-        if ($status) {
-            $status = sanitize_text_field($status);
+        // Idempotency: if order is already completed or processing, do not re-process
+        if (in_array($order->get_status(), ['completed', 'processing'], true)) {
+            $this->logger->info(
+                __FILE__,
+                __LINE__,
+                sprintf('onNotification:: Order %d is already %s', $orderId, $order->get_status())
+            );
+
+            return new WP_REST_Response([
+                'status' => 'OK',
+                'message' => sprintf('Order %d is already %s', $orderId, $order->get_status()),
+            ], 200);
         }
 
-        if (empty($status) || !in_array(
-            $status,
-            array_map(fn ($status) => strtolower($status->value), Status::cases())
-        )) {
+        $paymentIdParam = $request ? $request->get_param('payment_id') : filter_input(INPUT_GET, 'payment_id');
+        $storedPtn = (string)$order->get_meta(MetaKeysEnum::CAMOO_PAYMENT_TRANSACTION_ID->value);
+
+        if (!empty($paymentIdParam) && !empty($storedPtn) && (string)$paymentIdParam !== $storedPtn) {
             $this->logger->error(
                 __FILE__,
                 __LINE__,
-                'onNotification:: Invalide status ' . esc_html($status)
+                sprintf('onNotification:: Transaction ID mismatch: param %s vs stored %s', esc_html((string)$paymentIdParam), esc_html($storedPtn))
             );
 
             return new WP_REST_Response([
                 'status' => 'KO',
-                'message' => 'Bad Request - Invalid status parameter',
+                'message' => 'Transaction ID mismatch',
             ], 400);
         }
 
+        $ptn = !empty($storedPtn) ? $storedPtn : (string)$paymentIdParam;
+        if (empty($ptn)) {
+            $this->logger->error(__FILE__, __LINE__, 'onNotification:: Provider transaction ID not found');
+
+            return new WP_REST_Response([
+                'status' => 'KO',
+                'message' => 'Provider transaction ID not found',
+            ], 400);
+        }
+
+        $paymentApi = Plugin::getPaymentApi();
+        if ($paymentApi === null) {
+            $this->logger->error(__FILE__, __LINE__, 'onNotification:: Missing API credentials');
+
+            return new WP_REST_Response([
+                'status' => 'KO',
+                'message' => 'Internal Server Error - Missing API credentials',
+            ], 500);
+        }
+
+        try {
+            $verifiedPayment = $paymentApi->verify($ptn);
+        } catch (Throwable $exception) {
+            $this->logger->error(
+                __FILE__,
+                __LINE__,
+                'onNotification:: Payment verification failed: ' . esc_html($exception->getMessage())
+            );
+
+            return new WP_REST_Response([
+                'status' => 'KO',
+                'message' => 'Error verifying payment status with provider',
+            ], 502);
+        }
+
+        if ($verifiedPayment === null) {
+            return new WP_REST_Response([
+                'status' => 'KO',
+                'message' => 'Payment verification returned empty',
+            ], 502);
+        }
+
         $oldStatus = $order->get_status();
-        Plugin::processWebhookStatus($order, sanitize_text_field($status), $merchantReferenceId);
+        Plugin::processWebhookStatus(
+            $order,
+            strtolower($verifiedPayment->status),
+            $merchantReferenceId,
+            $verifiedPayment
+        );
 
         $this->logger->info(
             __FILE__,
             __LINE__,
-            'onNotification:: status ' . esc_html($status) . ' updates successfully'
+            'onNotification:: status ' . esc_html($verifiedPayment->status) . ' updates successfully'
         );
 
         return new WP_REST_Response([
@@ -518,7 +577,16 @@ class WC_CamooPay_Gateway extends WC_Payment_Gateway
     {
         $order_data = $wcOrder->get_data();
         $post_data = $this->get_post_data();
-        $phoneNumber = Plugin::cleanUpPhone($post_data['camoo_pay_phone_number']);
+        $phone = $post_data['camoo_pay_phone_number']
+            ?? Plugin::getBlocksCheckoutPhone($wcOrder->get_id())
+            ?? '';
+        $phoneNumber = Plugin::cleanUpPhone((string)$phone);
+        if (!preg_match('/^\d{9}$/', $phoneNumber)) {
+            throw new Exception(
+                __('Invalid Mobile Money number format. Please enter a valid 9-digit phone number.', 'camoo-pay-for-ecommerce')
+            );
+        }
+
         $orderData = [
             'external_reference' => $merchantReferenceId,
             'phone_number' => $phoneNumber,

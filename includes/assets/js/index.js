@@ -1,5 +1,9 @@
 (function () {
+    let registered = false;
+
     function register() {
+        if (registered) return true;
+
         const registry = window.wc?.blocksRegistry || window.wc?.wcBlocksRegistry;
         if (!registry?.registerPaymentMethod) return false;
 
@@ -14,15 +18,10 @@
 
         const isValidPhone = (v) => /^\d{9}$/.test(String(v || ''));
 
-        const iconUrl =
-            window.camooPayIconUrl ||
-            window.location.origin +
-            '/wp-content/plugins/camoo-pay-for-ecommerce/includes/assets/images/camoo-pay.png';
+        const settings = window.camooPaySettings || {};
+        const iconUrl = settings.iconUrl || window.camooPayIconUrl || '';
 
-        const iconMoMoUrl =
-            window.camooPayMoMoIconUrl ||
-            window.location.origin +
-            '/wp-content/plugins/camoo-pay-for-ecommerce/includes/assets/images/online_momo.png';
+        const iconMoMoUrl = settings.momoIconUrl || window.camooPayMoMoIconUrl || '';
 
         const label = el(
             'span',
@@ -55,7 +54,9 @@
 
             // keep ref in sync with state (NO re-render)
             const onChange = (e) => {
-                const v = e?.target?.value || '';
+                const v = String(e?.target?.value || '')
+                    .replace(/\D/g, '')
+                    .slice(0, 9);
                 phoneRef.current = v;
                 setPhone(v);
             };
@@ -89,20 +90,32 @@
                         },
                     };
                 });
-            }, []); // EMPTY DEPENDENCY ARRAY — critical
+            }, []); // EMPTY DEPENDENCY ARRAY - critical
 
             return el(
                 'div',
                 { className: 'camoo-pay-fields' },
 
-                el('p', {
-                    dangerouslySetInnerHTML: {
-                        __html: __(
-                            'Pay using <strong>Mobile Money</strong> (CAMOO PAY)',
+                el(
+                    'p',
+                    null,
+                    __(
+                        'Pay using ',
+                        'camoo-pay-for-ecommerce'
+                    ),
+                    el(
+                        'strong',
+                        null,
+                        __(
+                            'Mobile Money',
                             'camoo-pay-for-ecommerce'
-                        ),
-                    },
-                }),
+                        )
+                    ),
+                    __(
+                        ' (CAMOO PAY)',
+                        'camoo-pay-for-ecommerce'
+                    )
+                ),
 
                 el(
                     'div',
@@ -123,6 +136,7 @@
                         required: true,
                         value: phone,
                         onChange,
+                        'aria-label': __('Mobile Money number', 'camoo-pay-for-ecommerce'),
                         placeholder: __(
                             'Enter your Mobile Money number',
                             'camoo-pay-for-ecommerce'
@@ -144,10 +158,13 @@
             supports: { features: ['products'] },
         });
 
+        registered = true;
+
         return true;
     }
 
     if (!register()) {
         document.addEventListener('DOMContentLoaded', register);
+        window.addEventListener('load', register, { once: true });
     }
 })();

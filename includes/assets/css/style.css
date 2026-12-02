@@ -47,10 +47,6 @@ div.camoo-pay-mobile-money-phone-number {
 ================================ */
 
 /* Mobile Money image wrapper */
-.camoo-pay-mobile-money-phone-number {
-    text-align: center;
-    margin-top: 16px;
-}
 .camoo-pay-phone-input:focus {
     outline: none;
     border-color: #2271b1;

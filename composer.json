@@ -4,7 +4,7 @@
     "type": "wordpress-plugin",
     "require": {
         "php": ">=8.1",
-        "camoo/payment-api": "^1.0"
+        "camoo/payment-api": "^1.0.4"
     },
     "minimum-stability": "dev",
     "homepage": "https://camoo.cm",

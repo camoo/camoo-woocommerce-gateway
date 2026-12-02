@@ -152,20 +152,13 @@ if (!class_exists(PluginAdmin::class)) {
                 exit;
             }
 
-            WC()->payment_gateways();
-            $settings = get_option('woocommerce_' . Plugin::WC_CAMOO_PAY_GATEWAY_ID . '_settings', []);
-
-            $consumerKey = sanitize_text_field($settings['camoo_pay_key'] ?? '');
-            $consumerSecret = sanitize_text_field($settings['camoo_pay_secret'] ?? '');
-
-            if ($consumerKey === '' || $consumerSecret === '') {
+            $paymentApi = Plugin::getPaymentApi();
+            if ($paymentApi === null) {
                 wc_add_wp_error_notices(new WP_Error('camoo_pay_missing_credentials', __('Missing API credentials', 'camoo-pay-for-ecommerce')));
                 wp_safe_redirect(self::getRedirectUrl());
                 exit;
             }
 
-            $client = Client::create($consumerKey, $consumerSecret);
-            $paymentApi = new PaymentApi($client);
             $ptn = $order->get_meta(MetaKeysEnum::CAMOO_PAYMENT_TRANSACTION_ID->value);
 
             if ($ptn) {
